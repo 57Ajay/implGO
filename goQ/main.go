@@ -2,33 +2,22 @@ package main
 
 import (
 	"fmt"
-	"sync"
+	"unsafe"
 
-	"github.com/57ajay/goQ/queue"
+	"golang.org/x/sys/cpu"
 )
 
-func fill(name string, q *queue.Queue[int]) {
-	for i := range 10_000 {
-		q.Enqueue(i)
-	}
-
-	fmt.Println(name)
+type check struct {
+	name string
+	x    cpu.CacheLinePad
+	age  int
 }
 
 func main() {
-	a := queue.Queue[int]{}
-
-	wg := sync.WaitGroup{}
-
-	wg.Go(func() {
-		fill("a", &a)
-	})
-
-	wg.Go(func() {
-		fill("b", &a)
-	})
-
-	wg.Wait()
-
-	fmt.Println("a len: ", a.Len())
+	c := check{
+		name: "AJAY",
+		age:  69,
+	}
+	fmt.Println(c)
+	fmt.Println(unsafe.Sizeof(cpu.CacheLinePad{}))
 }
