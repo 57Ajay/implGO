@@ -1,14 +1,19 @@
 // Package queue
 package queue
 
+import "sync"
+
 type Queue[T any] struct {
-	count int
+	mu    sync.Mutex
+	data  []T
 	head  int
 	tail  int
-	data  []T
+	count int
 }
 
 func (q *Queue[T]) Enqueue(value T) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	if cap(q.data) == 0 {
 		q.data = make([]T, 16)
 		q.data[q.tail] = value
@@ -43,6 +48,9 @@ func (q *Queue[T]) Enqueue(value T) {
 }
 
 func (q *Queue[T]) Dequeue() (T, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
 	var zero T
 	if q.count == 0 {
 		return zero, false
@@ -55,5 +63,8 @@ func (q *Queue[T]) Dequeue() (T, bool) {
 }
 
 func (q *Queue[T]) Len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
 	return q.count
 }

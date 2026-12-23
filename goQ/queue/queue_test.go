@@ -2,6 +2,7 @@ package queue
 
 import (
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -142,6 +143,104 @@ func TestQueueReuseAfterWrapAround(t *testing.T) {
 	// This time the next read starts at a different position in the ring.
 	q.Enqueue(42)
 	requireDequeue(t, &q, 42)
+	requireLen(t, &q, 0)
+}
+
+// Run these tests with -race. A correct final length alone can hide races.
+func TestConcurrentLen(t *testing.T) {
+	const n = 10000
+	var q Queue[int]
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range n {
+			q.Enqueue(i)
+		}
+	})
+
+	// There is only one producer and no consumer, so Len can only increase
+	// or stay the same. No particular intermediate length is required.
+	last := 0
+	for range n {
+		got := q.Len()
+		if got < last || got > n {
+			t.Errorf("Len() = %d after %d, want a value in [%d, %d]", got, last, last, n)
+			break
+		}
+		last = got
+	}
+	wg.Wait()
+	requireLen(t, &q, n)
+}
+
+func TestConcurrentProducers(t *testing.T) {
+	const n = 10000
+	type message struct {
+		producer int
+		seq      int
+	}
+	var q Queue[message]
+	var wg sync.WaitGroup
+	for p := range 2 {
+		wg.Go(func() {
+			for i := range n {
+				q.Enqueue(message{producer: p, seq: i})
+			}
+		})
+	}
+	wg.Wait()
+	requireLen(t, &q, 2*n)
+
+	// The producers may interleave in any order. Each producer's sequence
+	// must still be 0 through n-1, with no missing or repeated messages.
+	var next [2]int
+	for i := range 2 * n {
+		m, ok := q.Dequeue()
+		if !ok {
+			t.Fatalf("queue empty after %d messages, want %d", i, 2*n)
+		}
+		p := m.producer
+		if p < 0 || p >= len(next) {
+			t.Fatalf("message %d has unknown producer %d", i, p)
+		}
+		if m.seq != next[p] {
+			t.Fatalf("message %d from producer %d has sequence %d, want %d", i, p, m.seq, next[p])
+		}
+		next[p]++
+	}
+	if next != [2]int{n, n} {
+		t.Fatalf("messages per producer = %v, want %d each", next, n)
+	}
+	requireLen(t, &q, 0)
+}
+
+func TestConcurrentEnqueueDequeue(t *testing.T) {
+	// Prefill so even a consumer that runs first can remove n messages.
+	// This exercises both ends of the ring without timing or retry loops.
+	const n = 1024
+	var q Queue[int]
+	for i := range n {
+		q.Enqueue(i)
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range n {
+			q.Enqueue(n + i)
+		}
+	})
+	// The length may change between calls while the producer is active.
+	for want := range n {
+		got, ok := q.Dequeue()
+		if !ok || got != want {
+			t.Errorf("Dequeue() = (%d, %t), want (%d, true)", got, ok, want)
+			break
+		}
+	}
+	wg.Wait()
+	requireLen(t, &q, n)
+	for i := range n {
+		requireDequeue(t, &q, n+i)
+	}
 	requireLen(t, &q, 0)
 }
 
