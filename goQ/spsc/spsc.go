@@ -12,7 +12,9 @@ type Queue[T any] struct {
 	head         atomic.Uint64
 	cachedTail   uint64
 	consumerHead uint64
+	acquired     uint64
 	_            cpu.CacheLinePad
+	reserved     uint64
 	tail         atomic.Uint64
 	cachedHead   uint64
 	producerTail uint64
@@ -28,6 +30,9 @@ func New[T any](capacity int) *Queue[T] {
 }
 
 func (q *Queue[T]) Enqueue(value T) bool {
+	if q.reserved != 0 {
+		panic("active reservation must be committed first")
+	}
 
 	tail := q.producerTail
 	l := tail - q.cachedHead
@@ -48,6 +53,10 @@ func (q *Queue[T]) Enqueue(value T) bool {
 }
 
 func (q *Queue[T]) Dequeue() (T, bool) {
+	if q.acquired != 0 {
+		panic("active acquire must be released first")
+	}
+
 	var zero T
 	headIdx := q.consumerHead
 
@@ -68,6 +77,9 @@ func (q *Queue[T]) Dequeue() (T, bool) {
 }
 
 func (q *Queue[T]) EnqueueBatch(values []T) int {
+	if q.reserved != 0 {
+		panic("active reservation must be committed first")
+	}
 	if len(values) == 0 {
 		return 0
 	}
@@ -102,6 +114,9 @@ func (q *Queue[T]) EnqueueBatch(values []T) int {
 }
 
 func (q *Queue[T]) DequeueBatch(dst []T) int {
+	if q.acquired != 0 {
+		panic("active acquire must be released first")
+	}
 	if len(dst) == 0 {
 		return 0
 	}
@@ -135,4 +150,119 @@ func (q *Queue[T]) DequeueBatch(dst []T) int {
 	q.consumerHead = next
 	q.head.Store(next)
 	return int(toRead)
+}
+
+func (q *Queue[T]) Reserve(n int) []T {
+	if q.reserved != 0 {
+		panic("active reservation must be committed first")
+	}
+	if n <= 0 {
+		return nil
+	}
+
+	capacity := uint64(cap(q.data))
+	tail := q.producerTail
+	start := tail & (capacity - 1)
+	free := capacity - (tail - q.cachedHead)
+	requested := uint64(n)
+	limit := min(requested, capacity-start)
+
+	if free < limit {
+		q.cachedHead = q.head.Load()
+		free = capacity - (tail - q.cachedHead)
+	}
+
+	if free == 0 {
+		return nil
+	}
+
+	writable := min(free, limit)
+	end := start + writable
+	q.reserved = writable
+	return q.data[start:end:end]
+}
+
+func (q *Queue[T]) Commit(n int) {
+	reserved := q.reserved
+	if n < 0 || uint64(n) > reserved {
+		panic("commit count out of the range")
+	}
+
+	if reserved == 0 {
+		return
+	}
+
+	q.reserved = 0
+	tail := q.producerTail
+	capacity := uint64(cap(q.data))
+	start := tail & (capacity - 1)
+	committed := uint64(n)
+
+	if committed < reserved {
+		clear(q.data[start+committed : start+reserved])
+	}
+
+	if committed > 0 {
+		next := tail + committed
+		q.producerTail = next
+		q.tail.Store(next)
+	}
+
+}
+
+func (q *Queue[T]) Acquire(n int) []T {
+	if q.acquired != 0 {
+		panic("active acquire must be released first")
+	}
+	if n <= 0 {
+		return nil
+	}
+
+	capacity := uint64(cap(q.data))
+	head := q.consumerHead
+	start := head & (capacity - 1)
+	available := q.cachedTail - head
+	requested := uint64(n)
+	limit := min(requested, capacity-start)
+
+	if available < limit {
+		q.cachedTail = q.tail.Load()
+		available = q.cachedTail - head
+	}
+
+	if available == 0 {
+		return nil
+	}
+
+	readable := min(available, limit)
+	end := start + readable
+	q.acquired = readable
+	return q.data[start:end:end]
+}
+
+func (q *Queue[T]) Release(n int) {
+	acquired := q.acquired
+	if n < 0 || uint64(n) > acquired {
+		panic("release count out of range")
+	}
+
+	if acquired == 0 {
+		return
+	}
+
+	q.acquired = 0
+	if n == 0 {
+		return
+	}
+
+	head := q.consumerHead
+	capacity := uint64(cap(q.data))
+	start := head & (capacity - 1)
+	released := uint64(n)
+
+	clear(q.data[start : start+released])
+
+	next := head + released
+	q.consumerHead = next
+	q.head.Store(next)
 }
