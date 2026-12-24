@@ -9,7 +9,6 @@ import (
 	"time"
 )
 
-// V3 suite. Use in place of the earlier spsc_test.go.
 // The slot, cache and rollover checks inspect private state only while
 // the queue is idle. The concurrent test uses only the public API.
 func TestNewRejectsInvalidCapacity(t *testing.T) {
@@ -99,6 +98,78 @@ func TestSlotClearedAndNilPayload(t *testing.T) {
 	}
 }
 
+// TestV4Walkthrough inspects the queue between calls in one goroutine.
+// A consumer must be able to see even a single item, and a producer must
+// be able to reuse a slot as soon as Dequeue has returned.
+func TestV4Walkthrough(t *testing.T) {
+	q := New[string](2)
+	check := func(step string, wantTail, wantHead uint64, slot0, slot1 string) {
+		t.Helper()
+		tail, head := q.tail.Load(), q.head.Load()
+		t.Logf("%-16s slots=%q  producerTail=%d tail=%d  consumerHead=%d head=%d  cachedHead=%d cachedTail=%d",
+			step, q.data, q.producerTail, tail, q.consumerHead, head, q.cachedHead, q.cachedTail)
+		if q.producerTail != wantTail || tail != wantTail {
+			t.Fatalf("%s: producerTail=%d, tail=%d, want both %d", step, q.producerTail, tail, wantTail)
+		}
+		if q.consumerHead != wantHead || head != wantHead {
+			t.Fatalf("%s: consumerHead=%d, head=%d, want both %d", step, q.consumerHead, head, wantHead)
+		}
+		if q.data[0] != slot0 || q.data[1] != slot1 {
+			t.Fatalf("%s: got slots %q, want %q", step, q.data, []string{slot0, slot1})
+		}
+	}
+	enqueue := func(value string, wantOK bool) {
+		t.Helper()
+		if ok := q.Enqueue(value); ok != wantOK {
+			t.Fatalf("Enqueue(%q) returned %t, want %t", value, ok, wantOK)
+		}
+	}
+	dequeue := func(want string, wantOK bool) {
+		t.Helper()
+		if value, ok := q.Dequeue(); value != want || ok != wantOK {
+			t.Fatalf("Dequeue returned (%q, %t), want (%q, %t)", value, ok, want, wantOK)
+		}
+	}
+
+	check("initial", 0, 0, "", "")
+	enqueue("A", true)
+	check("enqueue A", 1, 0, "A", "")
+	enqueue("B", true)
+	check("enqueue B", 2, 0, "A", "B")
+	enqueue("C", false)
+	check("queue full", 2, 0, "A", "B")
+	dequeue("A", true)
+	check("dequeue A", 2, 1, "", "B")
+	enqueue("C", true)
+	check("enqueue C", 3, 1, "C", "B")
+	dequeue("B", true)
+	check("dequeue B", 3, 2, "C", "")
+	dequeue("C", true)
+	check("dequeue C", 3, 3, "", "")
+	dequeue("", false)
+	check("queue empty", 3, 3, "", "")
+}
+
+// Stop the producer short of a hypothetical 32-item batch. No extra
+// enqueue or flush should be necessary for the consumer to see all 17.
+func TestV4ProducerStopsAt17(t *testing.T) {
+	q := New[int](64)
+	for i := 1; i <= 17; i++ {
+		if !q.Enqueue(i) {
+			t.Fatalf("could not enqueue item %d", i)
+		}
+	}
+	for i := 1; i <= 17; i++ {
+		v, ok := q.Dequeue()
+		if !ok || v != i {
+			t.Fatalf("producer stopped after 17 enqueues: got (%d, %t), want (%d, true)", v, ok, i)
+		}
+	}
+	if _, ok := q.Dequeue(); ok {
+		t.Fatal("queue should be empty after 17 dequeues")
+	}
+}
+
 // A deterministic schedule tests the refresh-on-boundary policy without
 // depending on goroutine scheduling. Both snapshots are private uint64s.
 func TestCachedIndices(t *testing.T) {
@@ -158,6 +229,8 @@ func TestCounterRollover(t *testing.T) {
 	q.tail.Store(start)
 	q.cachedHead = start
 	q.cachedTail = start
+	q.producerTail = start
+	q.consumerHead = start
 	if _, ok := q.Dequeue(); ok {
 		t.Fatal("empty queue returned a value immediately before rollover")
 	}
@@ -166,16 +239,16 @@ func TestCounterRollover(t *testing.T) {
 			t.Fatalf("Enqueue(%d) failed across rollover", i)
 		}
 	}
-	if q.Enqueue(5) || q.tail.Load() != 2 {
-		t.Fatal("expected a full queue with tail at 2")
+	if q.Enqueue(5) || q.tail.Load() != 2 || q.producerTail != 2 {
+		t.Fatal("expected a full queue with both tail counters at 2")
 	}
 	for i := 1; i <= 4; i++ {
 		if v, ok := q.Dequeue(); !ok || v != i {
 			t.Fatalf("Dequeue = (%d, %t), want (%d, true)", v, ok, i)
 		}
 	}
-	if _, ok := q.Dequeue(); ok || q.head.Load() != 2 {
-		t.Fatal("expected an empty queue with head at 2")
+	if _, ok := q.Dequeue(); ok || q.head.Load() != 2 || q.consumerHead != 2 {
+		t.Fatal("expected an empty queue with both head counters at 2")
 	}
 }
 
